@@ -505,7 +505,7 @@ function montar() {
           <button type="button" class="boton secundario" id="btnImportarIdeas">💡 Importar ideas (archivo)</button>
           <input type="file" id="archivoIdeas" accept=".json,application/json" hidden>
         </p>
-        <p class="atribucion">Mapa © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · OpenFreeMap · Rutas a pie: FOSSGIS · Búsqueda: Photon<br>Versión 30 (nombres de días)</p>
+        <p class="atribucion">Mapa © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · OpenFreeMap · Rutas a pie: FOSSGIS · Búsqueda: Photon<br>Versión 32 (rutas de Google Maps)</p>
       </section>
       <button type="button" class="boton-lista" id="abrirPanel">☰ Ver la lista</button>
     </div>
@@ -694,8 +694,54 @@ function sitioDirecto(q) {
   return { nombre: (nombre || "Sitio de Google Maps").trim(), lat: +m[1], lng: +m[2] };
 }
 
+/** Enlace de una RUTA de Google Maps (…/maps/dir/Origen/Destino/…) → origen, destino y modo. */
+function rutaDirecta(q) {
+  const url = (q.match(/https?:\/\/\S+/) || [])[0];
+  if (!url || !/\/maps\/dir\//.test(url)) return null;
+  const trozo = url.split("/maps/dir/")[1].split("/@")[0].split("/data=")[0].split("?")[0];
+  const nombres = trozo.split("/").filter(Boolean).map(t => { try { return decodeURIComponent(t.replace(/\+/g, " ")); } catch { return t; } });
+  const puntos = [...url.matchAll(/!1d(-?\d+\.\d+)!2d(-?\d+\.\d+)/g)].map(m => ({ lat: +m[2], lng: +m[1] }));
+  if (puntos.length < 2) return null;
+  const n = (i) => (nombres[i] || "Parada").split(",")[0].replace(/[\u{1F1E6}-\u{1F1FF}\uFE0F\u200D]/gu, "").trim();
+  const ult = puntos.length - 1;
+  const modo = { "0": "taxi", "1": "andando", "2": "andando" }[(url.match(/!3e(\d)/) || [])[1]] || "metro";
+  return { origen: { nombre: n(0), ...puntos[0] }, destino: { nombre: n(ult), ...puntos[ult] }, modo, enlace: url };
+}
+
+async function anadirRutaGoogle(r) {
+  const delDia = paradas.filter(p => (p.dia || 1) === dia).sort((x, y) => (x.orden || 0) - (y.orden || 0));
+  const cerca = (p, l) => distancia(p, l) < 120;
+  const yaO = delDia.find(p => cerca(p, r.origen)), yaD = delDia.find(p => cerca(p, r.destino) && (!yaO || p.orden > yaO.orden));
+  const tipos = { metro: "🚇 Metro", bus: "🚌 Bus", tren: "🚆 Tren", tranvia: "🚊 Tranvía" };
+  let tipo = r.modo;
+  if (tipo === "metro") {
+    const e = (prompt(`🗺️ Ruta de Google Maps: ${r.origen.nombre} → ${r.destino.nombre}\n\n${yaO && yaD ? "Las dos paradas ya están en este día: cambio el tramo entre ellas." : "Añado las paradas que falten al final del día."}\n\n¿Cómo vais? Escribe: M (metro), B (bus), T (tren) o TR (tranvía)`, "M") || "").trim().toUpperCase();
+    if (!e) return;
+    tipo = { M: "metro", B: "bus", T: "tren", TR: "tranvia" }[e] || "metro";
+  }
+  let minutos = 0;
+  if (tipo !== "andando") {
+    const m = prompt(`${tipos[tipo] || "🚕 Taxi"}: ¿cuántos minutos dice Google Maps? (puedes abrir el enlace para verlo)${tipo === "taxi" ? "\nVacío = calcularlo" : ""}`, "");
+    if (m === null) return;
+    minutos = parseInt(m, 10) || 0;
+  }
+  const lote = writeBatch(db);
+  let orden = delDia.reduce((x, p) => Math.max(x, p.orden || 0), 0);
+  const crear = (l) => { const ref = doc(collection(db, "viajes", viajeId, "paradas")); lote.set(ref, {
+    dia, orden: ++orden, nombre: l.nombre, lat: l.lat, lng: l.lng, minutosVisita: 0, notas: "", categoria: "visita",
+    horaReserva: "", codigoReserva: "", visitada: false, creado: serverTimestamp() }); return ref.id; };
+  const idO = yaO ? yaO.id : crear(r.origen);
+  const idD = yaD ? yaD.id : crear(r.destino);
+  lote.update(doc(db, "viajes", viajeId, "paradas", idO), { tramo: {
+    destinoId: idD, tipo, linea: "", subida: "", bajada: "", minutos, frecuencia: 0, notas: "", puntos: [], pasos: [],
+    esperaMin: 0, horaSalida: "", horaLlegada: "", porDonde: [], alternativa: 0, enlace: r.enlace } });
+  await lote.commit();
+}
+
 async function buscar(q) {
   const c = mapa.getCenter();
+  const ruta = rutaDirecta(q);
+  if (ruta) { $("#busca").value = ""; $("#resultados").hidden = true; await anadirRutaGoogle(ruta); return; }
   const directo = sitioDirecto(q);
   if (directo) {
     const caja = $("#resultados");
@@ -1014,7 +1060,8 @@ async function pintar() {
         </div>
         ${t ? `<div class="tramo"><button type="button" class="cambiar" data-tramo="${i}" aria-label="Cambiar cómo vais">
           <span class="editar" aria-hidden="true">✏️</span>${ICONO[t.tipo] || "🚶"} <b>${t.texto}</b>${t.etiqueta ? ` · ${t.etiqueta}` : ""}
-          ${t.tarde ? `<br>⚠️ No llegáis a tiempo a la salida de las ${esc(configDe(p, delDia[i + 1])?.horaSalida)}` : ""}${t.sub ? `<br>${t.sub}` : ""}</button></div>` : ""}
+          ${t.tarde ? `<br>⚠️ No llegáis a tiempo a la salida de las ${esc(configDe(p, delDia[i + 1])?.horaSalida)}` : ""}${t.sub ? `<br>${t.sub}` : ""}</button>
+          ${configDe(p, delDia[i + 1])?.enlace ? `<a href="${esc(configDe(p, delDia[i + 1]).enlace)}" target="_blank" rel="noopener" style="color:var(--terracota);font-size:.85rem;margin-left:34px">🗺️ Ver en Google Maps</a>` : ""}</div>` : ""}
       </li>`;
     }).join("");
     lista.querySelectorAll("[data-tramo]").forEach(b => b.onclick = () => { if (!modo) abrirTramo(delDia[+b.dataset.tramo], delDia[+b.dataset.tramo + 1]); });
@@ -1548,7 +1595,8 @@ async function guardarTramo(c) {
   const ref = doc(db, "viajes", viajeId, "paradas", a.id);
   const gp = (lista) => (lista || []).map(p => new GeoPoint(p.lat, p.lng));
   const solo = (t, x, vacio) => t ? x : vacio;
-  if (c.tipo === "andando" && !c.notas && !c.porDonde.length && !c.alternativa) {
+  const enlace = c.enlace || configDe(a, tramoForm.b)?.enlace || "";
+  if (c.tipo === "andando" && !c.notas && !c.porDonde.length && !c.alternativa && !enlace) {
     await updateDoc(ref, { tramo: deleteField() });
     return;
   }
@@ -1567,7 +1615,8 @@ async function guardarTramo(c) {
     horaSalida: c.tipo === "ruta" || pub ? (c.horaSalida || "") : "",
     horaLlegada: pub ? (c.horaLlegada || "") : "",
     porDonde: c.tipo === "andando" ? gp(c.porDonde) : [],
-    alternativa: c.tipo === "andando" ? (c.alternativa || 0) : 0
+    alternativa: c.tipo === "andando" ? (c.alternativa || 0) : 0,
+    enlace
   } });
 }
 
@@ -1769,7 +1818,10 @@ async function buscarTransporte(a, b) {
     });
     let html = andando ? `<p class="nota">🚶 Andando directamente: ${fMin(andando)}</p>` : "";
     if (referencia) html += `<p class="nota">Aún no hay horarios publicados para esa fecha. Te enseño los del ${referencia} como referencia.</p>`;
-    if (!opciones.length) html += `<p class="nota">No hay rutas en transporte para este trayecto${andando ? "; andando compensa más" : ""}.</p>`;
+    if (!opciones.length) html += `<p class="nota">No hay rutas en transporte para este trayecto${andando ? "; andando compensa más" : ": esta zona no tiene horarios publicados aquí (pasa, por ejemplo, en Madrid)"}.</p>`;
+    // Siempre: abrir el mismo trayecto en Google Maps, en transporte público
+    html += `<a class="boton secundario ancho" style="display:block;text-align:center;text-decoration:none;margin:8px 0" target="_blank" rel="noopener"
+      href="https://www.google.com/maps/dir/?api=1&origin=${a.lat},${a.lng}&destination=${b.lat},${b.lng}&travelmode=transit">🚇 Ver en Google Maps en transporte</a>`;
     html += opciones.map((o, k) => `<button type="button" class="opcion" data-op="${k}">
       <span class="horas">${o.salida} → ${o.llegada}</span> <span class="nota">${fMin(o.total)}, ${o.transbordos === 0 ? "directo" : o.transbordos === 1 ? "1 transbordo" : o.transbordos + " transbordos"}</span>
       ${o.directo ? `<small>${o.directo}</small>` : ""}
